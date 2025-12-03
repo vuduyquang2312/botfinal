@@ -1,0 +1,1249 @@
+// Đăng ký các lệnh dành riêng cho admin
+const { createActivationKey, listActivationKeys } = require('./keyService');
+const { handleManualLogin, startTokenRefreshLoop } = require('./loginManager');
+const AdminAccount = require('../models/AdminAccount');
+const AdAdminAccount = require('../models/AdAdminAccount');
+const User = require('../models/User');
+const ActivationCode = require('../models/ActivationCode');
+const logger = require('../utils/logger');
+
+// Hàng đợi đơn giản nội bộ để lần lượt xử lý yêu cầu broadcast
+const broadcastQueue = [];
+let isProcessingBroadcast = false;
+const adminBroadcastTimestamps = new Map();
+// Trạng thái tạm khi admin chuẩn bị cộng xu / trừ xu cho user từ API /users
+const pendingAddCoins = new Map(); // chatId -> { userId }
+const pendingSubCoins = new Map(); // chatId -> { userId }
+const BROADCAST_COOLDOWN_MS = Number(process.env.BROADCAST_COOLDOWN_MS) || 60 * 1000;
+const FIND_USER_HISTORY_LIMIT = Number(process.env.FIND_USER_HISTORY_LIMIT) || 5;
+
+function isFromAdminChat(msg, adminChatId) {
+  if (!adminChatId) return false;
+  return String(msg.chat.id) === String(adminChatId);
+}
+
+function parseBalanceArgument(text) {
+  const parts = text.trim().split(/\s+/);
+  if (parts.length < 2) {
+    return { valid: false, message: 'Vui lòng dùng cú pháp /key <số tiền>.' };
+  }
+
+  const balance = Number(parts[1]);
+  if (Number.isNaN(balance) || balance <= 0) {
+    return { valid: false, message: 'Số tiền không hợp lệ. Ví dụ: /key 500000.' };
+  }
+
+  return { valid: true, balance: Math.floor(balance) };
+}
+
+function replyToCommand(bot, msg, text, options = {}) {
+  return bot.sendMessage(
+    msg.chat.id,
+    text,
+    { reply_to_message_id: msg.message_id, ...options }
+  );
+}
+
+function parseSendArguments(text) {
+  const payload = text.replace(/^\/send/i, '').trim();
+  if (!payload) {
+    return { valid: false, message: 'Cú pháp: /send <chatId|all> <nội dung>' };
+  }
+
+  const firstSpace = payload.indexOf(' ');
+  if (firstSpace === -1) {
+    return { valid: false, message: 'Vui lòng nhập nội dung tin nhắn.' };
+  }
+
+  const target = payload.slice(0, firstSpace).trim();
+  const content = payload.slice(firstSpace + 1).trim();
+
+  if (!target) {
+    return { valid: false, message: 'Vui lòng nhập chatId hoặc "all".' };
+  }
+
+  if (!content) {
+    return { valid: false, message: 'Vui lòng nhập nội dung tin nhắn.' };
+  }
+
+  return { valid: true, target, content };
+}
+
+function parseEditBalanceArguments(text) {
+  const payload = text.replace(/^\/editbalance/i, '').trim();
+  if (!payload) {
+    return { valid: false, message: 'Cú pháp: /editBalance <chatId> <số dư mới>' };
+  }
+
+  const parts = payload.split(/\s+/);
+  if (parts.length < 2) {
+    return { valid: false, message: 'Vui lòng nhập đủ chatId và số dư mới.' };
+  }
+
+  const chatId = parts[0].trim();
+  const balanceValue = Number(parts[1]);
+
+  if (!chatId) {
+    return { valid: false, message: 'ChatId không hợp lệ.' };
+  }
+
+  if (Number.isNaN(balanceValue) || balanceValue < 0) {
+    return { valid: false, message: 'Số dư phải là số không âm.' };
+  }
+
+  return { valid: true, chatId, balance: Math.floor(balanceValue) };
+}
+
+function parseDeleteAccountArguments(text) {
+  const payload = text.replace(/^\/deleteaccount/i, '').trim();
+  if (!payload) {
+    return { valid: false, message: 'Cú pháp: /deleteAccount <chatId>' };
+  }
+
+  return { valid: true, chatId: payload.split(/\s+/)[0] };
+}
+
+async function sendMessageToChat(bot, chatId, content) {
+  try {
+    await bot.sendMessage(chatId, content);
+    return { chatId, success: true };
+  } catch (error) {
+    logger.error('send_message_failed', { chatId, error: error.message });
+    return { chatId, success: false, error: error.message };
+  }
+}
+
+function delay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function broadcastMessage(bot, content) {
+  const cursor = User.find(
+    { chatId: { $exists: true, $ne: null } },
+    { chatId: 1 }
+  )
+    .lean()
+    .cursor();
+
+  const batchSize = Number(process.env.BROADCAST_BATCH_SIZE) || 30;
+  const batchDelayMs = Number(process.env.BROADCAST_BATCH_DELAY_MS) || 1000;
+
+  let total = 0;
+  let sent = 0;
+  let failed = 0;
+  const failures = [];
+
+  for await (const userDoc of cursor) {
+    total += 1;
+    const result = await sendMessageToChat(bot, userDoc.chatId, content);
+    if (result.success) {
+      sent += 1;
+    } else {
+      failed += 1;
+      failures.push(result);
+    }
+
+    if (total % batchSize === 0) {
+      await delay(batchDelayMs);
+    }
+  }
+
+  return {
+    total,
+    sent,
+    failed,
+    failures,
+  };
+}
+
+async function processBroadcastQueue(bot) {
+  if (isProcessingBroadcast) {
+    return;
+  }
+  isProcessingBroadcast = true;
+
+  while (broadcastQueue.length) {
+    const job = broadcastQueue.shift();
+    try {
+      logger.info('broadcast_job_start', { requestedBy: job.requestedBy });
+      const result = await broadcastMessage(bot, job.content);
+      logger.info('broadcast_job_finish', {
+        requestedBy: job.requestedBy,
+        total: result.total,
+        sent: result.sent,
+        failed: result.failed,
+      });
+      if (job.onComplete) {
+        await job.onComplete({ result });
+      }
+    } catch (error) {
+      logger.error('broadcast_job_error', { requestedBy: job?.requestedBy, error: error.message });
+      if (job?.onComplete) {
+        await job.onComplete({ error });
+      }
+    }
+  }
+
+  isProcessingBroadcast = false;
+}
+
+function enqueueBroadcastJob(bot, job) {
+  const position = broadcastQueue.length + 1;
+  broadcastQueue.push(job);
+  processBroadcastQueue(bot).catch((error) => {
+    logger.error('broadcast_process_error', { error: error.message });
+  });
+  return position;
+}
+
+function formatKeyList(codes) {
+  if (!codes.length) {
+    return 'Chưa có key nào.';
+  }
+
+  const rows = codes.map((codeDoc) => {
+    const status = codeDoc.isUsed
+      ? `✅ ${codeDoc.usedByUser?.phone || codeDoc.usedBy}`
+      : '🕒 CHƯA DÙNG';
+    return `| ${codeDoc.code} | ${codeDoc.balance} | ${status} `;
+  });
+
+  return [
+    '| Mã key   | Số dư   | Trạng thái |',
+    ...rows,
+  ].join('\n');
+}
+
+function parseLoginArguments(text) {
+  const payload = text.replace(/^\/login/i, '').trim();
+  if (!payload) {
+    return { valid: false, message: 'Cú pháp: /login <username> && <password>' };
+  }
+
+  let username;
+  let password;
+
+  if (payload.includes('&&')) {
+    [username, password] = payload.split(/\s*&&\s*/);
+  } else {
+    const parts = payload.split(/\s+/);
+    username = parts[0];
+    password = parts[1];
+  }
+
+  if (!username || !password) {
+    return { valid: false, message: 'Cú pháp: /login <username> && <password>' };
+  }
+
+  return { valid: true, username, password };
+}
+
+function parseLoginAdArguments(text) {
+  const payload = text.replace(/^\/loginad/i, '').trim();
+  if (!payload) {
+    return { valid: false, message: 'Cú pháp: /loginad <username> && <password>' };
+  }
+
+  let username;
+  let password;
+
+  if (payload.includes('&&')) {
+    [username, password] = payload.split(/\s*&&\s*/);
+  } else {
+    const parts = payload.split(/\s+/);
+    username = parts[0];
+    password = parts[1];
+  }
+
+  if (!username || !password) {
+    return { valid: false, message: 'Cú pháp: /loginad <username> && <password>' };
+  }
+
+  return { valid: true, username, password };
+}
+
+function escapeRegExp(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+async function findUserByIdentifier(identifier) {
+  const trimmed = identifier?.trim();
+  if (!trimmed) {
+    return null;
+  }
+
+  const queries = [];
+  if (/^\d+$/.test(trimmed)) {
+    const chatId = Number(trimmed);
+    queries.push({ chatId });
+  }
+
+  const sanitizedPhone = trimmed.replace(/\s+/g, '');
+  if (/^\+?\d{9,15}$/.test(sanitizedPhone)) {
+    queries.push({ phone: sanitizedPhone });
+  }
+
+  const usernameCandidate = trimmed.replace(/^@/, '');
+  if (usernameCandidate) {
+    const regex = new RegExp(`^${escapeRegExp(usernameCandidate)}$`, 'i');
+    queries.push({ username: regex });
+  }
+
+  if (queries.length === 0) {
+    queries.push({ phone: sanitizedPhone });
+  }
+
+  for (const query of queries) {
+    const user = await User.findOne(query).lean();
+    if (user) {
+      return user;
+    }
+  }
+
+  return null;
+}
+
+function formatDate(value) {
+  if (!value) {
+    return 'N/A';
+  }
+  const date = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(date.getTime())) {
+    return 'N/A';
+  }
+  return date.toLocaleString('vi-VN', { hour12: false });
+}
+
+function formatHistoryEntries(entries) {
+  if (!entries.length) {
+    return '  - Chưa từng kích hoạt/nạp.';
+  }
+
+  return entries
+    .map((entry, index) => {
+      const usedTime = formatDate(entry.updatedAt || entry.createdAt);
+      return `  ${index + 1}. ${entry.code} • ${entry.balance} xu • ${usedTime}`;
+    })
+    .join('\n');
+}
+
+function formatUserDetails(user, history) {
+  const usernameLabel = user.username ? `@${user.username}` : 'Không có';
+  const phoneLabel = user.phone || 'Chưa liên kết';
+  const callModeLabel =
+    user.callMode === 'auto' ? 'Hô tự động' : user.callMode === 'manual' ? 'Hô thủ công' : 'Chưa chọn';
+
+  return [
+    '👤 Thông tin người dùng',
+    `• Telegram ID: ${user.telegramId}`,
+    `• Chat ID: ${user.chatId}`,
+    `• Username: ${usernameLabel}`,
+    `• Phone: ${phoneLabel}`,
+    `• Đã kích hoạt: ${user.isActivated ? '✅ Có' : '❌ Chưa'}`,
+    `• Trạng thái: ${user.isSuspended ? '⛔ Đang bị khóa tạm' : '✅ Đang hoạt động'}`,
+    `• Số dư: ${user.balance} xu`,
+    `• Chế độ hô lệnh: ${callModeLabel}`,
+    `• Tạo lúc: ${formatDate(user.createdAt)}`,
+    `• Cập nhật: ${formatDate(user.updatedAt)}`,
+    '',
+    '🧾 Lịch sử kích hoạt/nạp gần nhất:',
+    formatHistoryEntries(history),
+  ].join('\n');
+}
+
+function buildSuspendKeyboard(user) {
+  const action = user.isSuspended ? 'resume' : 'suspend';
+  const label = user.isSuspended ? '🔓 Mở khóa' : '⛔ Khóa tạm';
+  return [
+    [
+      {
+        text: label,
+        callback_data: `FINDUSER_TOGGLE:${user.telegramId}:${action}`,
+      },
+    ],
+  ];
+}
+
+function formatUserSummaryList(users) {
+  if (!users.length) {
+    return 'Chưa có người dùng nào.';
+  }
+
+  const header = 'STT | Chat ID | Số dư | Ngày tạo';
+  const rows = users.map((user, index) => {
+    const chatId = user.chatId || 'N/A';
+    const balance = user.balance ?? 0;
+    const createdAt = formatDate(user.createdAt);
+    return `${index + 1} | ${chatId} | ${balance} | ${createdAt}`;
+  });
+
+  return [header, ...rows].join('\n');
+}
+
+async function getAnyAdminToken() {
+  const admin = await AdAdminAccount.findOne({ token: { $exists: true, $ne: '' } })
+    .sort({ updatedAt: -1 })
+    .lean();
+  return admin?.token || null;
+}
+
+module.exports = function registerAdminCommands(bot, config) {
+  const adminChatId = config.adminChatId;
+
+  if (!adminChatId) {
+    logger.warn('admin_chat_not_configured');
+    return;
+  }
+
+  startTokenRefreshLoop();
+
+  bot.onText(/^\/key(?:\s+\S+)?$/i, async (msg) => {
+    if (!isFromAdminChat(msg, adminChatId)) {
+      return;
+    }
+
+    const validation = parseBalanceArgument(msg.text);
+    if (!validation.valid) {
+      await replyToCommand(bot, msg, validation.message);
+      return;
+    }
+
+    try {
+      const key = await createActivationKey({
+        balance: validation.balance,
+        creatorId: msg.from.id,
+        chatId: msg.chat.id,
+      });
+
+      await replyToCommand(
+        bot,
+        msg,
+        `Đã tạo key ${key.code} với số dư ${key.balance}`
+      );
+    } catch (error) {
+      logger.error('create_key_failed', { error: error.message });
+      await replyToCommand(bot, msg, 'Không thể tạo key, vui lòng thử lại.');
+    }
+  });
+
+  bot.onText(/^\/list-key$/i, async (msg) => {
+    if (!isFromAdminChat(msg, adminChatId)) {
+      return;
+    }
+
+    try {
+      const codes = await listActivationKeys({ limit: 20 });
+      await replyToCommand(
+        bot,
+        msg,
+        formatKeyList(codes),
+        { disable_web_page_preview: true }
+      );
+    } catch (error) {
+      logger.error('list_key_failed', { error: error.message });
+      await replyToCommand(bot, msg, 'Không thể lấy danh sách key.');
+    }
+  });
+
+  bot.onText(/^\/login\s+.+/i, async (msg) => {
+    if (!isFromAdminChat(msg, adminChatId)) {
+      return;
+    }
+
+    const parsed = parseLoginArguments(msg.text);
+    if (!parsed.valid) {
+      await replyToCommand(bot, msg, parsed.message);
+      return;
+    }
+
+    await handleManualLogin({
+      bot,
+      chatId: msg.chat.id,
+      username: parsed.username,
+      password: parsed.password,
+    });
+  });
+
+  bot.onText(/^\/loginad\s+.+/i, async (msg) => {
+    if (!isFromAdminChat(msg, adminChatId)) {
+      return;
+    }
+
+    const parsed = parseLoginAdArguments(msg.text);
+    if (!parsed.valid) {
+      await replyToCommand(bot, msg, parsed.message);
+      return;
+    }
+
+    const LOGIN_URL = 'https://api.toolbcr79.com/auth/login';
+
+    let fetchFn = global.fetch;
+    if (!fetchFn) {
+      fetchFn = (...args) => import('node-fetch').then(({ default: nodeFetch }) => nodeFetch(...args));
+    }
+
+    try {
+      const response = await fetchFn(LOGIN_URL, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          username: parsed.username,
+          password: parsed.password,
+        }),
+      });
+
+      let data = {};
+      try {
+        data = await response.json();
+      } catch (error) {
+        // ignore JSON parse error
+      }
+
+      const tokenValue = data?.access_token || data?.token;
+      if (!response.ok || !tokenValue) {
+        const message = data?.message || 'Đăng nhập thất bại.';
+        throw new Error(message);
+      }
+
+      await AdAdminAccount.findOneAndUpdate(
+        { username: parsed.username },
+        { username: parsed.username, password: parsed.password, token: tokenValue },
+        { upsert: true, new: true }
+      );
+
+      await replyToCommand(
+        bot,
+        msg,
+        `✅ Đăng nhập AD thành công cho tài khoản ${parsed.username}. Token đã được lưu.`
+      );
+    } catch (error) {
+      logger.error('loginad_failed', { error: error.message });
+      await replyToCommand(
+        bot,
+        msg,
+        `❌ Không thể đăng nhập AD: ${error.message || 'Lỗi không xác định.'}`
+      );
+    }
+  });
+
+  bot.onText(/^\/finduser\b(?:\s+.+)?$/i, async (msg) => {
+    if (!isFromAdminChat(msg, adminChatId)) {
+      return;
+    }
+
+    const identifier = msg.text.replace(/^\/finduser/i, '').trim();
+    if (!identifier) {
+      await replyToCommand(bot, msg, 'Cú pháp: /finduser <phone|chatId|username>');
+      return;
+    }
+
+    try {
+      const user = await findUserByIdentifier(identifier);
+      if (!user) {
+        await replyToCommand(bot, msg, '❌ Không tìm thấy người dùng phù hợp.');
+        return;
+      }
+
+      const history = await ActivationCode.find({ usedBy: user.telegramId })
+        .sort({ updatedAt: -1 })
+        .limit(FIND_USER_HISTORY_LIMIT)
+        .lean();
+
+      await bot.sendMessage(
+        msg.chat.id,
+        formatUserDetails(user, history),
+        {
+          reply_to_message_id: msg.message_id,
+          reply_markup: { inline_keyboard: buildSuspendKeyboard(user) },
+        }
+      );
+    } catch (error) {
+      logger.error('find_user_failed', { identifier, error: error.message });
+      await replyToCommand(bot, msg, '❌ Không thể tìm người dùng. Vui lòng thử lại.');
+    }
+  });
+
+  bot.onText(/^\/send\b/i, async (msg) => {
+    if (!isFromAdminChat(msg, adminChatId)) {
+      return;
+    }
+
+    const parsed = parseSendArguments(msg.text);
+    if (!parsed.valid) {
+      await replyToCommand(bot, msg, parsed.message);
+      return;
+    }
+
+    const target = parsed.target.toLowerCase();
+    const content = parsed.content;
+
+    if (target === 'all') {
+      const now = Date.now();
+      const lastTime = adminBroadcastTimestamps.get(msg.from.id) || 0;
+      if (now - lastTime < BROADCAST_COOLDOWN_MS) {
+        const waitSeconds = Math.ceil((BROADCAST_COOLDOWN_MS - (now - lastTime)) / 1000);
+        await replyToCommand(bot, msg, `⏳ Vui lòng đợi ${waitSeconds}s trước khi gửi broadcast tiếp theo.`);
+        return;
+      }
+      adminBroadcastTimestamps.set(msg.from.id, now);
+
+      const position = enqueueBroadcastJob(bot, {
+        content,
+        requestedBy: msg.from.id,
+        onComplete: async ({ error, result }) => {
+          if (error) {
+            await replyToCommand(bot, msg, `❌ Broadcast thất bại: ${error.message || 'Lỗi không xác định.'}`);
+            return;
+          }
+          await replyToCommand(
+            bot,
+            msg,
+            `✅ Đã gửi cho ${result.sent}/${result.total} người.\n❌ Thất bại: ${result.failed}`
+          );
+        },
+      });
+
+      await replyToCommand(
+        bot,
+        msg,
+        `📬 Yêu cầu broadcast đã vào hàng đợi (vị trí #${position}).`
+      );
+      return;
+    }
+
+    const chatId = Number.isNaN(Number(target)) ? target : Number(target);
+
+    const result = await sendMessageToChat(bot, chatId, content);
+    if (result.success) {
+      await replyToCommand(bot, msg, `✅ Đã gửi tin nhắn đến ${chatId}.`);
+    } else {
+      await replyToCommand(bot, msg, `❌ Không thể gửi tin nhắn đến ${chatId}: ${result.error || 'Lỗi không xác định.'}`);
+    }
+  });
+
+  bot.onText(/^\/editbalance\b/i, async (msg) => {
+    if (!isFromAdminChat(msg, adminChatId)) {
+      return;
+    }
+
+    const parsed = parseEditBalanceArguments(msg.text);
+    if (!parsed.valid) {
+      await replyToCommand(bot, msg, parsed.message);
+      return;
+    }
+
+    const chatId = Number.isNaN(Number(parsed.chatId)) ? parsed.chatId : Number(parsed.chatId);
+
+    try {
+      const updatedUser = await User.findOneAndUpdate(
+        { chatId },
+        { balance: parsed.balance },
+        {
+          new: true,
+          projection: { chatId: 1, balance: 1 },
+        }
+      ).lean();
+
+      if (!updatedUser) {
+        await replyToCommand(bot, msg, `❌ Không tìm thấy người dùng với chatId ${chatId}.`);
+        return;
+      }
+
+      await replyToCommand(bot, msg, `✅ Đã cập nhật số dư chatId ${chatId} thành ${parsed.balance}.`);
+    } catch (error) {
+      logger.error('edit_balance_failed', { chatId, error: error.message });
+      await replyToCommand(bot, msg, '❌ Không thể cập nhật số dư. Vui lòng thử lại.');
+    }
+  });
+
+  bot.onText(/^\/deleteaccount\b/i, async (msg) => {
+    if (!isFromAdminChat(msg, adminChatId)) {
+      return;
+    }
+
+    const parsed = parseDeleteAccountArguments(msg.text);
+    if (!parsed.valid) {
+      await replyToCommand(bot, msg, parsed.message);
+      return;
+    }
+
+    const chatId = Number.isNaN(Number(parsed.chatId)) ? parsed.chatId : Number(parsed.chatId);
+
+    try {
+      const deleted = await User.findOneAndDelete(
+        { chatId },
+        { projection: { chatId: 1 } }
+      ).lean();
+      if (!deleted) {
+        await replyToCommand(bot, msg, `❌ Không tìm thấy người dùng với chatId ${chatId}.`);
+        return;
+      }
+
+      await replyToCommand(bot, msg, `🗑️ Đã xóa tài khoản chatId ${chatId}.`);
+    } catch (error) {
+      logger.error('delete_account_failed', { chatId, error: error.message });
+      await replyToCommand(bot, msg, '❌ Không thể xóa tài khoản. Vui lòng thử lại.');
+    }
+  });
+
+  bot.on('callback_query', async (query) => {
+    if (!query?.data) {
+      return;
+    }
+
+    const data = query.data;
+
+    // Nút xem toàn bộ người dùng (file CSV) cho lệnh /anlus
+    if (data === 'ANLUS_EXPORT_ALL') {
+      if (!query.message || !isFromAdminChat(query.message, adminChatId)) {
+        await bot.answerCallbackQuery(query.id, { text: 'Bạn không có quyền.', show_alert: true });
+        return;
+      }
+
+      try {
+        const users = await User.find(
+          { chatId: { $exists: true, $ne: null } },
+          { chatId: 1, balance: 1, createdAt: 1 }
+        )
+          .sort({ createdAt: 1 })
+          .lean();
+
+        if (!users.length) {
+          await bot.answerCallbackQuery(query.id, { text: 'Không có người dùng nào.', show_alert: true });
+          return;
+        }
+
+        const header = 'STT,Chat ID,Số dư,Ngày tạo';
+        const rows = users.map((user, index) => {
+          const chatId = user.chatId || '';
+          const balance = user.balance ?? 0;
+          const createdAt = formatDate(user.createdAt);
+          return `${index + 1},${chatId},${balance},${createdAt}`;
+        });
+        const csv = [header, ...rows].join('\n');
+
+        await bot.sendDocument(
+          query.message.chat.id,
+          Buffer.from(csv, 'utf-8'),
+          {
+            caption: `📄 Danh sách toàn bộ người dùng (tổng: ${users.length}).`,
+          },
+          {
+            filename: 'users.csv',
+            contentType: 'text/csv',
+          }
+        );
+
+        await bot.answerCallbackQuery(query.id, { text: 'Đã gửi file danh sách người dùng.' });
+      } catch (error) {
+        logger.error('anlus_export_all_failed', { error: error.message });
+        await bot.answerCallbackQuery(query.id, { text: '❌ Không thể lấy danh sách người dùng.', show_alert: true });
+      }
+
+      return;
+    }
+
+    if (data.startsWith('CHECK_ADD_COINS:')) {
+      if (!query.message || !isFromAdminChat(query.message, adminChatId)) {
+        await bot.answerCallbackQuery(query.id, { text: 'Bạn không có quyền.', show_alert: true });
+        return;
+      }
+
+      const [, userId] = data.split(':');
+      if (!userId) {
+        await bot.answerCallbackQuery(query.id, { text: 'Dữ liệu không hợp lệ.', show_alert: true });
+        return;
+      }
+
+      pendingAddCoins.set(query.message.chat.id, { userId });
+
+      await bot.answerCallbackQuery(query.id, {
+        text: 'Nhập số xu bằng lệnh /addcoins <số_xu>.',
+        show_alert: true,
+      });
+
+      await bot.sendMessage(
+        query.message.chat.id,
+        [
+          '💰 Bạn đã chọn Cộng Xu cho user này.',
+          'Vui lòng nhập số xu muốn cộng bằng lệnh:',
+          '/addcoins <số_xu>',
+          'Ví dụ: /addcoins 10',
+          '',
+          'Gõ /canceladd để hủy thao tác cộng xu hiện tại.',
+        ].join('\n')
+      );
+
+      return;
+    }
+
+    if (data.startsWith('CHECK_EDIT_COINS:')) {
+      if (!query.message || !isFromAdminChat(query.message, adminChatId)) {
+        await bot.answerCallbackQuery(query.id, { text: 'Bạn không có quyền.', show_alert: true });
+        return;
+      }
+
+      const [, userId] = data.split(':');
+      if (!userId) {
+        await bot.answerCallbackQuery(query.id, { text: 'Dữ liệu không hợp lệ.', show_alert: true });
+        return;
+      }
+
+      pendingSubCoins.set(query.message.chat.id, { userId });
+
+      await bot.answerCallbackQuery(query.id, {
+        text: 'Nhập số xu cần trừ bằng lệnh /subcoins <số_xu>.',
+        show_alert: true,
+      });
+
+      await bot.sendMessage(
+        query.message.chat.id,
+        [
+          '💸 Bạn đã chọn Trừ Xu cho user này.',
+          'Vui lòng nhập số xu muốn trừ bằng lệnh:',
+          '/subcoins <số_xu>',
+          'Ví dụ: /subcoins 10',
+          '',
+          'Gõ /cancelsub để hủy thao tác trừ xu hiện tại.',
+        ].join('\n')
+      );
+
+      return;
+    }
+
+    if (!data.startsWith('FINDUSER_TOGGLE')) {
+      return;
+    }
+
+    if (!query.message || !isFromAdminChat(query.message, adminChatId)) {
+      await bot.answerCallbackQuery(query.id, { text: 'Bạn không có quyền.', show_alert: true });
+      return;
+    }
+
+    const [, telegramIdStr, action] = data.split(':');
+    const telegramId = Number(telegramIdStr);
+    if (!telegramId || !['suspend', 'resume'].includes(action)) {
+      await bot.answerCallbackQuery(query.id, { text: 'Dữ liệu không hợp lệ.', show_alert: true });
+      return;
+    }
+
+    try {
+      const user = await User.findOneAndUpdate(
+        { telegramId },
+        { isSuspended: action === 'suspend' },
+        { new: true }
+      ).lean();
+
+      if (!user) {
+        await bot.answerCallbackQuery(query.id, { text: 'Không tìm thấy người dùng.', show_alert: true });
+        return;
+      }
+
+      const history = await ActivationCode.find({ usedBy: telegramId })
+        .sort({ updatedAt: -1 })
+        .limit(FIND_USER_HISTORY_LIMIT)
+        .lean();
+
+      await bot.editMessageText(
+        formatUserDetails(user, history),
+        {
+          chat_id: query.message.chat.id,
+          message_id: query.message.message_id,
+          reply_markup: { inline_keyboard: buildSuspendKeyboard(user) },
+        }
+      );
+
+      await bot.answerCallbackQuery(query.id, {
+        text: action === 'suspend' ? 'Đã khóa tạm người dùng.' : 'Đã mở khóa người dùng.',
+      });
+    } catch (error) {
+      logger.error('toggle_suspend_failed', { telegramId, error: error.message });
+      await bot.answerCallbackQuery(query.id, { text: '❌ Có lỗi xảy ra.', show_alert: true });
+    }
+  });
+
+  bot.onText(/^\/help$/i, async (msg) => {
+    if (!isFromAdminChat(msg, adminChatId)) {
+      return;
+    }
+
+    const helpMessage = [
+      '*Danh sách lệnh admin:*',
+      '/key <số tiền> - Tạo key với số dư',
+      '/list-key - Xem 20 key gần nhất',
+      '/login <username> && <password> - Đăng nhập admin',
+      '/loginad <username> && <password> - Đăng nhập admin API /users',
+      '/send <chatId|all> <nội dung> - Gửi tin nhắn',
+      '/editBalance <chatId> <số dư> - Cập nhật số dư người dùng',
+      '/deleteAccount <chatId> - Xóa tài khoản người dùng',
+      '/finduser <phone|chatId|username> - Tra cứu và khóa tạm user',
+      '/anlus - Thống kê, xem danh sách người dùng',
+      '/check <tên nhân vật> - Tra cứu user từ API /users',
+    ].join('\n');
+
+    await replyToCommand(bot, msg, helpMessage, { parse_mode: 'Markdown' });
+  });
+
+  bot.onText(/^\/anlus$/i, async (msg) => {
+    if (!isFromAdminChat(msg, adminChatId)) {
+      return;
+    }
+
+    try {
+      const users = await User.find(
+        { chatId: { $exists: true, $ne: null } },
+        { chatId: 1, balance: 1, createdAt: 1 }
+      )
+        .sort({ createdAt: 1 })
+        .lean();
+
+      if (!users.length) {
+        await replyToCommand(bot, msg, 'Chưa có người dùng nào.');
+        return;
+      }
+
+      const MAX_PREVIEW = 50;
+      const previewUsers = users.slice(0, MAX_PREVIEW);
+      const previewText = formatUserSummaryList(previewUsers);
+
+      const parts = [
+        `📊 Thống kê người dùng:`,
+        `• Tổng số người dùng: ${users.length}`,
+        '',
+        previewText,
+      ];
+
+      if (users.length > MAX_PREVIEW) {
+        parts.push(
+          '',
+          `Hiển thị ${MAX_PREVIEW} người dùng đầu tiên.`,
+          `Nhấn nút bên dưới để tải toàn bộ danh sách (file CSV).`
+        );
+      }
+
+      await bot.sendMessage(msg.chat.id, parts.join('\n'), {
+        reply_to_message_id: msg.message_id,
+        reply_markup:
+          users.length > MAX_PREVIEW
+            ? {
+                inline_keyboard: [
+                  [
+                    {
+                      text: '📄 Xem toàn bộ người dùng',
+                      callback_data: 'ANLUS_EXPORT_ALL',
+                    },
+                  ],
+                ],
+              }
+            : undefined,
+      });
+    } catch (error) {
+      logger.error('anlus_failed', { error: error.message });
+      await replyToCommand(bot, msg, '❌ Không thể thống kê người dùng. Vui lòng thử lại.');
+    }
+  });
+
+  bot.onText(/^\/addcoins\b/i, async (msg) => {
+    if (!isFromAdminChat(msg, adminChatId)) {
+      return;
+    }
+
+    const pending = pendingAddCoins.get(msg.chat.id);
+    if (!pending) {
+      await replyToCommand(
+        bot,
+        msg,
+        '❗ Chưa có thao tác Cộng Xu nào đang chờ. Vui lòng dùng /check và bấm nút "Cộng Xu" trước.'
+      );
+      return;
+    }
+
+    const payload = msg.text.replace(/^\/addcoins/i, '').trim();
+    if (!payload) {
+      await replyToCommand(bot, msg, 'Cú pháp: /addcoins <số_xu>. Ví dụ: /addcoins 10');
+      return;
+    }
+
+    const amount = Number(payload.split(/\s+/)[0]);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      await replyToCommand(bot, msg, 'Số xu phải là số dương. Ví dụ: /addcoins 10');
+      return;
+    }
+
+    try {
+      const token = await getAnyAdminToken();
+      if (!token) {
+        await replyToCommand(
+          bot,
+          msg,
+          '❌ Chưa có token AD. Vui lòng dùng /loginad để đăng nhập trước.'
+        );
+        return;
+      }
+
+      const baseUrl = 'https://api.toolbcr79.com';
+      const url = `${baseUrl}/users/${pending.userId}/add-coins`;
+
+      let fetchFn = global.fetch;
+      if (!fetchFn) {
+        fetchFn = (...args) => import('node-fetch').then(({ default: nodeFetch }) => nodeFetch(...args));
+      }
+
+      const response = await fetchFn(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ amount: Math.floor(amount) }),
+      });
+
+      let data = {};
+      try {
+        data = await response.json();
+      } catch (error) {
+        // ignore parse error
+      }
+
+      if (!response.ok) {
+        const message = data?.message || 'Không thể cộng xu.';
+        await replyToCommand(
+          bot,
+          msg,
+          `❌ Lỗi cộng xu: ${message}`
+        );
+        return;
+      }
+
+      pendingAddCoins.delete(msg.chat.id);
+
+      const newCoins = data?.coins ?? 'không rõ';
+      await replyToCommand(
+        bot,
+        msg,
+        `✅ Đã cộng ${Math.floor(amount)} xu cho user.\nCoins mới: ${newCoins}`
+      );
+    } catch (error) {
+      logger.error('addcoins_failed', { error: error.message });
+      await replyToCommand(
+        bot,
+        msg,
+        `❌ Không thể cộng xu: ${error.message || 'Lỗi không xác định.'}`
+      );
+    }
+  });
+
+  bot.onText(/^\/canceladd$/i, async (msg) => {
+    if (!isFromAdminChat(msg, adminChatId)) {
+      return;
+    }
+
+    if (pendingAddCoins.has(msg.chat.id)) {
+      pendingAddCoins.delete(msg.chat.id);
+      await replyToCommand(bot, msg, '✅ Đã hủy thao tác Cộng Xu đang chờ.');
+    } else {
+      await replyToCommand(bot, msg, 'Hiện không có thao tác Cộng Xu nào cần hủy.');
+    }
+  });
+
+  bot.onText(/^\/subcoins\b/i, async (msg) => {
+    if (!isFromAdminChat(msg, adminChatId)) {
+      return;
+    }
+
+    const pending = pendingSubCoins.get(msg.chat.id);
+    if (!pending) {
+      await replyToCommand(
+        bot,
+        msg,
+        '❗ Chưa có thao tác Trừ Xu nào đang chờ. Vui lòng dùng /check và bấm nút "Sửa Xu" trước.'
+      );
+      return;
+    }
+
+    const payload = msg.text.replace(/^\/subcoins/i, '').trim();
+    if (!payload) {
+      await replyToCommand(bot, msg, 'Cú pháp: /subcoins <số_xu>. Ví dụ: /subcoins 10');
+      return;
+    }
+
+    const amount = Number(payload.split(/\s+/)[0]);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      await replyToCommand(bot, msg, 'Số xu phải là số dương. Ví dụ: /subcoins 10');
+      return;
+    }
+
+    try {
+      const token = await getAnyAdminToken();
+      if (!token) {
+        await replyToCommand(
+          bot,
+          msg,
+          '❌ Chưa có token AD. Vui lòng dùng /loginad để đăng nhập trước.'
+        );
+        return;
+      }
+
+      const baseUrl = 'https://api.toolbcr79.com';
+      const url = `${baseUrl}/users/${pending.userId}/subtract-coins`;
+
+      let fetchFn = global.fetch;
+      if (!fetchFn) {
+        fetchFn = (...args) => import('node-fetch').then(({ default: nodeFetch }) => nodeFetch(...args));
+      }
+
+      const response = await fetchFn(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ amount: Math.floor(amount) }),
+      });
+
+      let data = {};
+      try {
+        data = await response.json();
+      } catch (error) {
+        // ignore parse error
+      }
+
+      if (!response.ok) {
+        const message = data?.message || 'Không thể trừ xu.';
+        await replyToCommand(
+          bot,
+          msg,
+          `❌ Lỗi trừ xu: ${message}`
+        );
+        return;
+      }
+
+      pendingSubCoins.delete(msg.chat.id);
+
+      const newCoins = data?.coins ?? 'không rõ';
+      await replyToCommand(
+        bot,
+        msg,
+        `✅ Đã trừ ${Math.floor(amount)} xu của user.\nCoins mới: ${newCoins}`
+      );
+    } catch (error) {
+      logger.error('subcoins_failed', { error: error.message });
+      await replyToCommand(
+        bot,
+        msg,
+        `❌ Không thể trừ xu: ${error.message || 'Lỗi không xác định.'}`
+      );
+    }
+  });
+
+  bot.onText(/^\/cancelsub$/i, async (msg) => {
+    if (!isFromAdminChat(msg, adminChatId)) {
+      return;
+    }
+
+    if (pendingSubCoins.has(msg.chat.id)) {
+      pendingSubCoins.delete(msg.chat.id);
+      await replyToCommand(bot, msg, '✅ Đã hủy thao tác Trừ Xu đang chờ.');
+    } else {
+      await replyToCommand(bot, msg, 'Hiện không có thao tác Trừ Xu nào cần hủy.');
+    }
+  });
+
+  bot.onText(/^\/check\b/i, async (msg) => {
+    if (!isFromAdminChat(msg, adminChatId)) {
+      return;
+    }
+
+    const payload = msg.text.replace(/^\/check/i, '').trim();
+    if (!payload) {
+      await replyToCommand(bot, msg, 'Cú pháp: /check <tên nhân vật>');
+      return;
+    }
+
+    const characterName = payload.split(/\s+/)[0];
+
+    try {
+      const token = await getAnyAdminToken();
+      if (!token) {
+        await replyToCommand(
+          bot,
+          msg,
+          '❌ Chưa có token admin. Vui lòng dùng /login để đăng nhập trước.'
+        );
+        return;
+      }
+
+      const url = 'https://api.toolbcr79.com/users';
+      let fetchFn = global.fetch;
+      if (!fetchFn) {
+        fetchFn = (...args) => import('node-fetch').then(({ default: nodeFetch }) => nodeFetch(...args));
+      }
+
+      const response = await fetchFn(url, {
+        method: 'GET',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+      });
+
+      let data = [];
+      try {
+        data = await response.json();
+      } catch (error) {
+        // ignore parse error, data will stay empty
+      }
+
+      if (!response.ok) {
+        const message = (data && data.message) || 'Không thể lấy danh sách user từ API.';
+        throw new Error(message);
+      }
+
+      if (!Array.isArray(data)) {
+        await replyToCommand(bot, msg, 'Dữ liệu trả về không hợp lệ từ API /users.');
+        return;
+      }
+
+      const matchedUsers = data.filter(
+        (item) => typeof item.username === 'string' && item.username.toLowerCase() === characterName.toLowerCase()
+      );
+
+      if (!matchedUsers.length) {
+        await replyToCommand(bot, msg, `❌ Không tìm thấy nhân vật với tên: ${characterName}`);
+        return;
+      }
+
+      const user = matchedUsers[0];
+
+      const infoLines = [
+        '👤 Thông tin nhân vật từ API:',
+        `• Username: ${user.username}`,
+        `• Phone: ${user.phone || 'N/A'}`,
+        `• Coins: ${user.coins ?? 0}`,
+        `• Role: ${user.role || 'N/A'}`,
+      ].join('\n');
+
+      await bot.sendMessage(msg.chat.id, infoLines, {
+        reply_to_message_id: msg.message_id,
+        reply_markup: {
+          inline_keyboard: [
+            [
+              { text: '➕ Cộng Xu', callback_data: `CHECK_ADD_COINS:${user._id}` },
+              { text: '✏️ Sửa Xu', callback_data: `CHECK_EDIT_COINS:${user._id}` },
+            ],
+          ],
+        },
+      });
+    } catch (error) {
+      logger.error('check_character_failed', { error: error.message });
+      await replyToCommand(
+        bot,
+        msg,
+        `❌ Không thể kiểm tra nhân vật. Lỗi: ${error.message || 'Không xác định.'}`
+      );
+    }
+  });
+};
+

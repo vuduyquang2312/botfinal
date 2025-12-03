@@ -1,0 +1,72 @@
+{
+    "rooms": [
+      {
+        "name": "PG",
+        "games": [
+          "Quyết Chiến Giành Tiền Thưởng",
+          "Đường Mạt Chược",
+          "Kho Báu Azetec",
+          "Đường Mạt Chược 2",
+          "Neko May Mắn",
+          "Kỳ Lân Mách Nước",
+          "Thỏ May Mắn",
+          "Thần May Mắn",
+          "Truyền Thuyết Về Perseus",
+          "Giấc Mơ Ma Cao",
+          "Nhà Vô Địch Tốc Độ",
+          "Pháo Hoa Wild",
+          "Nữ Hoàng Tiền Thưởng",
+          "Kho Báu Của Thuyền Trưởng",
+          "Đôi Cánh Của Iguazu"
+        ]
+      },
+      {
+        "name": "JILI",
+        "games": [
+          "Ngọc May Mắn",
+          "Ngọc May Mắn 2",
+          "Ngọc May Mắn 3",
+          "Siêu Cấp Ace",
+          "Crazy Pusher",
+          "Quyền Vương",
+          "Ali Baba",
+          "Thợ Săn Tiền Thưởng",
+          "Tiền Đến Rồi",
+          "Điên Cuồng Cướp Vàng",
+          "Bảng Phong Thần",
+          "Trâu Rừng Xung Phong",
+          "3 Kho Báu Đồng Xu"
+        ]
+      },
+      {
+        "name": "FC",
+        "games": [
+          "Dạo Chơi Chợ Đêm",
+          "Cuối Năm",
+          "Kim Linh Thần Đèn",
+          "Dạo Chơi Phố Đêm 2",
+          "Huyền Thoại Của Inca",
+          "Cuối Năm 2",
+          "Siêu Nguyên Tố",
+          "Của Cải Dồi Dào",
+          "Báo Kim Tiền",
+          "Tây Bộ Phong Vân",
+          "Trâu Hoang Điên Cuồng",
+          "Ba Con Heo Nhỏ",
+          "Vũ Trụ Đại Chiến"
+        ]
+      },
+      {
+        "name": "SPRIBE",
+        "games": [
+          "Phi Công",
+          "Hilo",
+          "Plinko",
+          "Xúc Xắc",
+          "Đường Dây Nóng",
+          "Keno",
+          "Mini Roulette"
+        ]
+      }
+    ]
+  }
